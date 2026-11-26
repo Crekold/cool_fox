@@ -253,6 +253,16 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// Explicit `VICTORY_RDNA_FLOAT` override when set on non-RDNA hosts (e.g. NVIDIA
+/// with `7` = `MAX_MIN | LEGACY | MED3`, keeping `FRACT` safe).
+pub(crate) fn rdna_float_override() -> Option<u32> {
+    static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_RDNA_FLOAT").ok()?;
+        Some(parse_set(Some(value.as_str()), 0, rdna::ALL))
+    })
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code

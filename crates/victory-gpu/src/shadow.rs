@@ -81,6 +81,8 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// Total lookup hits for this window (hotness score for VRAM promotion/eviction).
+    asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -533,6 +535,18 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
+/// Maximum share of local VRAM budget (in percent, 50..=96) up to which
+/// read-only windows may be admitted (`VICTORY_CARD_WINDOWS_PERCENT`; 93 by default).
+fn window_vram_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOWS_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(93, |p| p.clamp(50, 96))
+    })
+}
+
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
@@ -543,8 +557,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let percent = window_vram_percent();
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * percent
     {
         return None;
     }
@@ -2810,6 +2825,19 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    const IDLE_VRAM_FRAMES: u64 = 3;
+    const IDLE_VRAM_MS: u64 = 500;
+    const HOT_PROMOTE_ASKS: u64 = 32;
+    const MAX_PROMOTIONS_PER_SWEEP: usize = 4;
+    static HOT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [evicted_n, evicted_b, promoted_n, promoted_b]
+
+    let window_cap = window_card_most();
+    let vram_pct = window_vram_percent();
+    let vram = if window_cap > 0 { host().and_then(|h| h.video_memory()) } else { None };
+
+    let mut vram_evicted = (0u64, 0u64);
+    let mut hot_promoted = (0u64, 0u64);
+
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2818,17 +2846,98 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut to_remove: Vec<(u64, u64)> = Vec::new();
+        let mut promote_candidates: Vec<((u64, u64), u64, u64)> = Vec::new(); // (key, asks, len)
+
+        for (&key, s) in map.iter() {
+            if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
+                continue;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            // 1. Fast eviction of cold VRAM-resident windows so hot windows can take their budget.
+            if window_cap > 0
+                && s.card.is_some()
+                && crate::host::long_ago(used, IDLE_VRAM_MS, IDLE_VRAM_FRAMES)
+            {
+                to_remove.push(key);
+                vram_evicted.0 += 1;
+                vram_evicted.1 += s.len;
+                continue;
+            }
+            // 2. Standard RAM idle eviction.
+            if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                to_remove.push(key);
+                continue;
+            }
+            // 3. Hot read-only RAM windows eligible for promotion to VRAM on next access.
+            if window_cap > 0
+                && s.card.is_none()
+                && !s.mapped
+                && s.place.is_none()
+                && !s.written.load(Ordering::Relaxed)
+            {
+                let asks = s.asks.load(Ordering::Relaxed);
+                if asks >= HOT_PROMOTE_ASKS {
+                    promote_candidates.push((key, asks, s.len));
+                }
+            }
+        }
+
+        if !promote_candidates.is_empty() {
+            // Highest heat-per-byte first (PDF Sec. 4.5: priority = hotness / bytes).
+            promote_candidates.sort_by(|a, b| {
+                let lhs = (b.1 as u128).saturating_mul(a.2.max(1) as u128);
+                let rhs = (a.1 as u128).saturating_mul(b.2.max(1) as u128);
+                lhs.cmp(&rhs)
+            });
+            let mut projected_win = WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(vram_evicted.1);
+            let mut projected_vram = vram.map(|[budget, used, ..]| {
+                (budget / 100 * vram_pct, used.saturating_sub(vram_evicted.1))
+            });
+            let mut promoted_now = 0usize;
+            for (key, _asks, len) in promote_candidates {
+                if promoted_now >= MAX_PROMOTIONS_PER_SWEEP {
+                    break;
+                }
+                if projected_win.saturating_add(len) > window_cap {
+                    continue;
+                }
+                if let Some((limit, ref mut used)) = projected_vram {
+                    if used.saturating_add(len) > limit {
+                        continue;
+                    }
+                    *used += len;
+                }
+                projected_win += len;
+                promoted_now += 1;
+                hot_promoted.0 += 1;
+                hot_promoted.1 += len;
+                to_remove.push(key);
+            }
+        }
+
+        to_remove.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
+    if vram_evicted.0 > 0 || hot_promoted.0 > 0 {
+        let en = HOT_STATS[0].fetch_add(vram_evicted.0, Ordering::Relaxed) + vram_evicted.0;
+        let eb = HOT_STATS[1].fetch_add(vram_evicted.1, Ordering::Relaxed) + vram_evicted.1;
+        let pn = HOT_STATS[2].fetch_add(hot_promoted.0, Ordering::Relaxed) + hot_promoted.0;
+        let pb = HOT_STATS[3].fetch_add(hot_promoted.1, Ordering::Relaxed) + hot_promoted.1;
+        static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::coarse_ms();
+        let prev = LAST_LOG.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 5000 && LAST_LOG.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            tracing::info!(
+                "window residency (hotness): evicted {} cold VRAM windows ({} MB), promoted {} hot RAM windows ({} MB); active window VRAM {} / {} MB",
+                en,
+                eb >> 20,
+                pn,
+                pb >> 20,
+                WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+                window_cap >> 20,
+            );
+        }
+    }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -2984,6 +3093,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            asks: AtomicU64::new(0),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -5255,6 +5365,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
+        shadow.asks.fetch_add(1, Ordering::Relaxed);
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {

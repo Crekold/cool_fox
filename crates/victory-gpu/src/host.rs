@@ -4203,9 +4203,9 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
+        // Four megabytes of results: 1,048,576 pieces (avoids half-full
+        // `card_results_low` WHY_MOST stalls when 50k+ pieces/frame fly).
+        const RESULTS: u64 = 4 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
@@ -5709,7 +5709,26 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(|| {
+                let mut names = std::collections::BTreeSet::new();
+                for run in runs {
+                    if let Ok(p) = run.pipelines.lock() {
+                        for name in p.iter() {
+                            names.insert(name.clone());
+                        }
+                    }
+                }
+                let has_check = card.as_ref().and_then(|c| c.check.as_ref()).is_some();
+                let preview: Vec<&str> = names.iter().take(6).map(String::as_str).collect();
+                format!(
+                    "lists={} total_cmdlists={} check={} pipes={} [{}]",
+                    runs.len(),
+                    lists.len(),
+                    u8::from(has_check),
+                    names.len(),
+                    preview.join(", ")
+                )
+            }) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);

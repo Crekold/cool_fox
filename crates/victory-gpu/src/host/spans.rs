@@ -26,6 +26,7 @@ pub(super) struct Spans {
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
     next: usize,
+    labels: Vec<String>,
     sums: Sums,
 }
 
@@ -33,7 +34,7 @@ pub(super) struct Spans {
 unsafe impl Send for Spans {}
 
 /// What the stamps read so far add up to.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Sums {
     /// Submissions, ticks the card worked on them, ticks between them.
     count: u64,
@@ -42,13 +43,15 @@ struct Sums {
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
     last: u64,
+    /// Top 5 slowest submissions in this window: (ticks, label).
+    top: Vec<(u64, String)>,
 }
 
 impl Sums {
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's.
-    fn add(&mut self, start: u64, end: u64) {
+    fn add(&mut self, start: u64, end: u64, label: &str) {
         if start == 0 || end < start {
             return;
         }
@@ -61,6 +64,11 @@ impl Sums {
         self.busy += took;
         self.longest = self.longest.max(took);
         self.last = end.max(self.last);
+        if !label.is_empty() && (self.top.len() < 5 || self.top.last().is_some_and(|&(t, _)| took > t)) {
+            self.top.push((took, label.to_string()));
+            self.top.sort_by(|a, b| b.0.cmp(&a.0));
+            self.top.truncate(5);
+        }
     }
 }
 
@@ -74,7 +82,7 @@ static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
-    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+    pub(super) fn span_lists(&self, label: impl FnOnce() -> String) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
@@ -98,7 +106,8 @@ impl Host {
             at.add(1).write_volatile(0);
             read
         };
-        spans.sums.add(start, end);
+        let prev_label = std::mem::replace(&mut spans.labels[i], label());
+        spans.sums.add(start, end, &prev_label);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -139,6 +148,7 @@ impl Host {
                 lists,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
+                labels: vec![String::new(); SPANS],
                 sums: Sums::default(),
             })
         }
@@ -208,6 +218,12 @@ pub(super) fn line(frames: f64) {
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms
     );
+    for (rank, (ticks, label)) in s.top.iter().enumerate() {
+        let one_ms = *ticks as f64 / spans.ticks_per_ms;
+        if one_ms >= 5.0 {
+            tracing::info!("  slowest GPU submit #{}: {:.1} ms | {}", rank + 1, one_ms, label);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -217,16 +233,16 @@ mod tests {
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {
         let mut s = Sums::default();
-        s.add(100, 150);
-        s.add(140, 200); // began before the last one ended
-        s.add(260, 270);
+        s.add(100, 150, "a");
+        s.add(140, 200, "b"); // began before the last one ended
+        s.add(260, 270, "c");
         assert_eq!((s.count, s.busy, s.between, s.longest, s.last), (3, 110, 60, 50, 270));
         // Never written, or nonsense: nothing.
-        s.add(0, 0);
-        s.add(300, 290);
+        s.add(0, 0, "d");
+        s.add(300, 290, "e");
         assert_eq!(s.count, 3);
         // Whole inside the last one.
-        s.add(265, 268);
+        s.add(265, 268, "f");
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
     }
 }
