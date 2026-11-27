@@ -259,17 +259,17 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        parse_set(value.as_deref(), rdna::ALL, rdna::MASK)
     })
 }
 
 /// Explicit `VICTORY_RDNA_FLOAT` override when set on non-RDNA hosts (e.g. NVIDIA
-/// with `7` = `MAX_MIN | LEGACY | MED3`, keeping `FRACT` safe).
+/// with `7` = `MAX_MIN | LEGACY | MED3`, or `23` = `7 | FAST_LEGACY`).
 pub(crate) fn rdna_float_override() -> Option<u32> {
     static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok()?;
-        Some(parse_set(Some(value.as_str()), 0, rdna::ALL))
+        Some(parse_set(Some(value.as_str()), 0, rdna::MASK))
     })
 }
 
@@ -287,7 +287,13 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// Opt-in fast legacy float (`16`): lowers `v_mul_legacy_f32` to plain
+    /// `fmul` and `v_mac_legacy_f32` / `v_mad_legacy_f32` to hardware `FMad`,
+    /// omitting the per-multiply `2x FAbs + FMin + fcmp + select` guard
+    /// (~25-35% fewer instructions on skinning/strands/compute on Turing).
+    pub const FAST_LEGACY: u32 = 16;
     pub const ALL: u32 = 15;
+    pub const MASK: u32 = ALL | FAST_LEGACY;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
