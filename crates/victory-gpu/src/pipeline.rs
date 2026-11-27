@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Embedded RAGE/FFX shader symbol (if present in the container) for profiling.
+    pub(crate) label: Option<String>,
     container: Vec<u8>,
     /// It is left out: it animates or draws hair strands ([`hair_strands`]),
     /// or serves rays that do not run ([`idle_without_rays`]).
@@ -70,6 +72,44 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+}
+
+impl Shader {
+    /// Diagnostic label including the embedded shader symbol when known.
+    pub(crate) fn display_name(&self) -> String {
+        match &self.label {
+            Some(label) => format!("{} {} ({})", self.stage, self.hash, label),
+            None => format!("{} {}", self.stage, self.hash),
+        }
+    }
+}
+
+/// Extracts an embedded RAGE (`*_Wrapped`) or FFX/FSR shader symbol from a
+/// console shader container, for diagnostics and GPU profiling.
+pub(crate) fn embedded_name(container: &[u8]) -> Option<String> {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    const END: &[u8] = b"_Wrapped";
+    if let Some((at, _)) = container.windows(END.len()).enumerate().find(|(_, w)| *w == END) {
+        let before = &container[at.saturating_sub(120)..at];
+        let name = before.rsplit(|&b| !is_ident(b)).next().unwrap_or_default();
+        if name.len() >= 4
+            && let Ok(s) = std::str::from_utf8(name)
+        {
+            return Some(s.to_owned());
+        }
+    }
+    for prefix in [b"FFX_".as_slice(), b"CS_".as_slice(), b"PS_".as_slice(), b"VS_".as_slice(), b"MS_".as_slice()] {
+        if let Some((at, _)) = container.windows(prefix.len()).enumerate().find(|(_, w)| *w == prefix) {
+            let after = &container[at..container.len().min(at + 96)];
+            let len = after.iter().take_while(|&&b| is_ident(b)).count();
+            if len >= 6
+                && let Ok(s) = std::str::from_utf8(&after[..len])
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
 }
 
 impl std::fmt::Debug for Shader {
@@ -174,6 +214,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                label: embedded_name(bytes),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 hair: hair_strands(bytes) || idle_without_rays(bytes),
@@ -231,6 +272,7 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        name = self.label.as_deref().unwrap_or(""),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"

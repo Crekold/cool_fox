@@ -400,6 +400,12 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// Diagnostic pipeline label with embedded RAGE/FFX shader names when available.
+fn format_shaders(shaders: &[Arc<Shader>]) -> String {
+    let parts: Vec<String> = shaders.iter().map(|s| s.display_name()).collect();
+    format!("[{}]", parts.join(", "))
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -637,14 +643,15 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            let display = format_shaders(shaders);
+            crate::host::name(&pso, || display.clone());
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: display,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -690,14 +697,15 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            let display = format_shaders(shaders);
+            crate::host::name(&pso, || display.clone());
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: display,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -796,7 +804,8 @@ impl HostPipeline {
             }
         };
         tracing::info!(?shaders, "host pipeline");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        let display = format_shaders(shaders);
+        crate::host::name(&pso, || display.clone());
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -813,7 +822,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: display,
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
