@@ -280,11 +280,106 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     done
 }
 
-/// [`apply`] with the file `VICTORY_WRITE_SITES` names.
+/// Opt-in Series X internal render scale override (`VICTORY_SERIESX_SCALE=0.5`
+/// for 1920x1080 internal scene rendering on a 3840x2160 output, clamped to
+/// `0.5..=1.0`). Patches only the mapped copy in memory after verifying the
+/// exact 39-byte function prologue/body at RVA `0x28F1E70`:
+///   `mov dword ptr [rcx+0x90], <scale>`
+///   `call 0x141FB4300` (preserved)
+///   `vmaxss -> vmovss xmm0, dword ptr [rsi+0x90]` (1-byte opcode `0x5F -> 0x10`)
+///   `vmovss dword ptr [rsi+0x94], xmm0`
+/// Never modifies files on disk and is a complete no-op unless explicitly set.
+const SERIESX_SCALE_RVA: usize = 0x28F_1E70;
+const SERIESX_SCALE_EXPECTED: [u8; 39] = [
+    0x56, // push rsi
+    0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+    0x48, 0x89, 0xCE, // mov rsi, rcx
+    0xC7, 0x81, 0x90, 0x00, 0x00, 0x00, // mov dword ptr [rcx+0x90], 2/3
+    0xAB, 0xAA, 0x2A, 0x3F, // 0x3F2AAAAB (2/3 f32) at +14..+18
+    0xE8, 0x79, 0x24, 0x6C, 0xFF, // call 0x141FB4300
+    0xC5, 0xFA, 0x5F, 0x86, 0x90, 0x00, 0x00, 0x00, // vmaxss xmm0, xmm0, [rsi+0x90] (+25 = 0x5F)
+    0xC5, 0xFA, 0x11, 0x86, 0x94, 0x00, 0x00, 0x00, // vmovss [rsi+0x94], xmm0
+];
+
+fn patch_seriesx_scale_bytes(code: &mut [u8], scale: f32) -> bool {
+    if code.len() < SERIESX_SCALE_EXPECTED.len()
+        || code[..SERIESX_SCALE_EXPECTED.len()] != SERIESX_SCALE_EXPECTED
+    {
+        return false;
+    }
+    code[14..18].copy_from_slice(&scale.to_le_bytes());
+    // Change `vmaxss xmm0, xmm0, dword ptr [rsi+0x90]` (0x5F) to
+    // `vmovss xmm0, dword ptr [rsi+0x90]` (0x10), keeping VEX `C5 FA` (vvvv=1111) intact.
+    code[25] = 0x10;
+    true
+}
+
+/// Applies [`VICTORY_SERIESX_SCALE`] to the mapped title image in memory if set.
+///
+/// # Safety
+/// `base..base + size` is a mapped image and nothing of it has run yet.
+unsafe fn apply_seriesx_scale(base: usize, size: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let Some(raw) = std::env::var("VICTORY_SERIESX_SCALE").ok() else {
+        return;
+    };
+    let Ok(scale) = raw.trim().parse::<f32>() else {
+        tracing::warn!(value = raw, "ignoring invalid VICTORY_SERIESX_SCALE (expected float in 0.5..=1.0)");
+        return;
+    };
+    if !(0.5..=1.0).contains(&scale) || !scale.is_finite() {
+        tracing::warn!(scale, "ignoring out-of-range VICTORY_SERIESX_SCALE (allowed 0.5..=1.0)");
+        return;
+    }
+    let Some(end) = SERIESX_SCALE_RVA.checked_add(SERIESX_SCALE_EXPECTED.len()) else {
+        return;
+    };
+    if end > size {
+        return;
+    }
+    let at = (base + SERIESX_SCALE_RVA) as *mut u8;
+    // SAFETY: verified inside mapped image `base..base + size`.
+    let mut buf = [0u8; SERIESX_SCALE_EXPECTED.len()];
+    unsafe { std::ptr::copy_nonoverlapping(at, buf.as_mut_ptr(), buf.len()) };
+    if !patch_seriesx_scale_bytes(&mut buf, scale) {
+        tracing::warn!(
+            rva = format_args!("{SERIESX_SCALE_RVA:#x}"),
+            "VICTORY_SERIESX_SCALE skipped: expected scaler signature not found in this build"
+        );
+        return;
+    }
+    let mut old = 0;
+    // SAFETY: mapped executable code before title execution; protection restored immediately.
+    unsafe {
+        if VirtualProtect(at.cast(), buf.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            tracing::warn!("VICTORY_SERIESX_SCALE VirtualProtect failed");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), at, buf.len());
+        VirtualProtect(at.cast(), buf.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at.cast(), buf.len());
+    }
+    let w = (3840.0 * scale).round() as u32;
+    let h = (2160.0 * scale).round() as u32;
+    tracing::info!(
+        scale,
+        approx_internal = format_args!("{w}x{h}"),
+        rva = format_args!("{SERIESX_SCALE_RVA:#x}"),
+        "Series X internal render scale overridden in memory (VICTORY_SERIESX_SCALE)"
+    );
+}
+
+/// [`apply`] with the file `VICTORY_WRITE_SITES` names, plus optional
+/// `VICTORY_SERIESX_SCALE` in-memory internal scale override.
 ///
 /// # Safety
 /// As [`apply`].
 pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
+    // SAFETY: by the caller.
+    unsafe { apply_seriesx_scale(base, size) };
     let Some(file) = std::env::var_os("VICTORY_WRITE_SITES") else {
         return;
     };
@@ -299,6 +394,39 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seriesx_scale_patch_executes_vmovss_cleanly() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+        };
+        let mut buf = SERIESX_SCALE_EXPECTED;
+        assert!(patch_seriesx_scale_bytes(&mut buf, 0.5));
+        assert_eq!(&buf[14..18], &0.5f32.to_le_bytes());
+        assert_eq!(buf[25], 0x10);
+        // Reject mismatched signature.
+        let mut wrong = SERIESX_SCALE_EXPECTED;
+        wrong[0] ^= 1;
+        assert!(!patch_seriesx_scale_bytes(&mut wrong, 0.5));
+        // Execute the exact patched sequence (replacing the 5-byte `call` with 5 NOPs
+        // plus epilogue) on the real host CPU to verify VEX `vmovss` encoding!
+        let mut code = Vec::new();
+        code.extend_from_slice(&buf);
+        code[18..23].copy_from_slice(&[0x90; 5]); // nop out external call for isolated test
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3]); // add rsp, 0x20; pop rsi; ret
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) };
+        assert!(!page.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            let f: unsafe extern "system" fn(*mut u8) = std::mem::transmute(page);
+            let mut obj = [0u32; 64];
+            f(obj.as_mut_ptr().cast());
+            assert_eq!(f32::from_bits(obj[0x90 / 4]), 0.5);
+            assert_eq!(f32::from_bits(obj[0x94 / 4]), 0.5);
+        }
+    }
 
     #[test]
     fn what_can_be_looked_at_first() {
