@@ -1398,10 +1398,14 @@ const HOST_LDS_DWORDS: u32 = 8192;
 /// Runs `f` while a group of two console waves orders its halves with a per-wave meet
 /// instead of a group barrier, where not every thread of the group arrives.
 pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
-    let was = HALF_MEETS.replace(true);
-    let r = f();
-    HALF_MEETS.set(was);
-    r
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HALF_MEETS.set(self.0);
+        }
+    }
+    let _restore = Restore(HALF_MEETS.replace(true));
+    f()
 }
 
 pub(super) fn half_meets() -> bool {
@@ -1434,10 +1438,14 @@ pub(super) fn meet_lds_sites() -> (u32, u32) {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_ANY.set(self.0);
+        }
+    }
+    let _restore = Restore(LOCAL_ANY.replace(true));
+    with_local_waves(f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -1457,10 +1465,14 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_WAVES.set(self.0);
+        }
+    }
+    let _restore = Restore(LOCAL_WAVES.replace(true));
+    f()
 }
 
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
@@ -4806,15 +4818,27 @@ impl<'a> Lower<'a> {
         self.end_guarded(guarded, &[]);
     }
 
-    /// Zeroes the meet table. Every thread runs it, then one group barrier, before any meet.
+    /// Zeroes the meet table in parallel across all threads in the group
+    /// (`i = tid, tid + group, ...`), then one group barrier, before any meet.
     fn zero_meet_slots(&mut self) {
         if self.meet_cap == 0 {
             return;
         }
         let n = self.meet_cap * 2 * self.meet_waves.max(1) + 3;
+        let group = self
+            .s
+            .threads
+            .map(|t| t.into_iter().product::<u32>())
+            .unwrap_or(1)
+            .max(1);
         let entry = self.s.entry;
+        let tid = self
+            .s
+            .op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, self.s.t.i32, 96, &[]);
+        let last = self.s.m.i32(n);
         let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(entry, Term::Br(head));
+        let has_work = self.s.m.cmp(entry, pred::IULT, tid, last);
+        self.s.m.terminate(entry, Term::CondBr(has_work, head, done));
         let i = self.s.m.phi(head, self.s.t.i32);
         let base = self.s.m.i32(self.meet_base);
         let idx = self.s.m.bin(head, Bin::Add, base, i);
@@ -4822,13 +4846,11 @@ impl<'a> Lower<'a> {
         let ptr = self.s.m.element(head, lds, idx);
         let zero = self.s.m.i32(0);
         self.s.m.store(head, ptr, zero);
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(head, Bin::Add, i, one);
-        let last = self.s.m.i32(n);
+        let stride = self.s.m.i32(group);
+        let next = self.s.m.bin(head, Bin::Add, i, stride);
         let more = self.s.m.cmp(head, pred::IULT, next, last);
         self.s.m.terminate(head, Term::CondBr(more, head, done));
-        let start = self.s.m.i32(0);
-        self.s.m.set_phi(i, vec![(start, entry), (next, head)]);
+        self.s.m.set_phi(i, vec![(tid, entry), (next, head)]);
         self.group_sync(done);
         self.s.entry = done;
     }
@@ -14473,5 +14495,27 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn thread_local_flags_restore_after_panic() {
+        assert!(!super::half_meets());
+        let _ = std::panic::catch_unwind(|| {
+            super::with_half_meets(|| {
+                assert!(super::half_meets());
+                panic!("simulated translator panic inside with_half_meets");
+            });
+        });
+        assert!(!super::half_meets(), "HALF_MEETS leaked after panic");
+
+        let _ = std::panic::catch_unwind(|| {
+            super::with_local_waves_any(|| {
+                assert!(super::LOCAL_WAVES.get());
+                assert!(super::LOCAL_ANY.get());
+                panic!("simulated translator panic inside with_local_waves_any");
+            });
+        });
+        assert!(!super::LOCAL_WAVES.get(), "LOCAL_WAVES leaked after panic");
+        assert!(!super::LOCAL_ANY.get(), "LOCAL_ANY leaked after panic");
     }
 }
