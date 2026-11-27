@@ -1455,19 +1455,18 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// If `this` is a placed `R9G9B9E5_SHAREDEXP` (67) single-mip single-layer
-/// alias of a host-written `R32_UINT` (42) texture that was created with
-/// `RelaxedFormatCasting` (`CreateCommittedResource3`), returns
+/// If `this` is a placed `R9G9B9E5_SHAREDEXP` (67) single-mip alias (2D,
+/// 2D array/cubemap, or 3D volume) of a host-written `R32_UINT` (42) texture
+/// created with `RelaxedFormatCasting` (`CreateCommittedResource3`), returns
 /// `(source, 67)` so descriptors can view `source` directly with zero copy.
+/// Multi-mip chains (`mip_levels > 1`) stay on the copy path to avoid
+/// same-dispatch subresource SRV+UAV state conflicts during mip downsamples.
 #[cfg(windows)]
 pub(crate) fn castable_alias_of(this: This) -> Option<(Held, u32)> {
     const R9G9B9E5_SHAREDEXP: u32 = 67;
     let source = alias_of(this)?;
     let r = resource(this);
-    if pc_format(r.desc.format) != R9G9B9E5_SHAREDEXP
-        || r.desc.mip_levels != 1
-        || r.desc.depth_or_array_size != 1
-    {
+    if pc_format(r.desc.format) != R9G9B9E5_SHAREDEXP || r.desc.mip_levels != 1 {
         return None;
     }
     let copy = host_copy(source.get())?;
@@ -2678,17 +2677,16 @@ fn host_texture_as(
             )
         }
     } else {
-        // Zero-copy relaxed format casting: `R32_UINT` (42) single-mip
-        // single-layer UAV/RTV textures are created castable to
-        // `R9G9B9E5_SHAREDEXP` (67) so placed R9G9B9E5 SRV aliases read
-        // them directly without a 2-hop buffer copy or duplicate VRAM texture.
+        // Zero-copy relaxed format casting: `R32_UINT` (42) single-mip UAV/RTV
+        // textures (2D, 2D arrays/cubemaps, and 3D volumes) are created
+        // castable to `R9G9B9E5_SHAREDEXP` (67) so placed R9G9B9E5 SRV aliases
+        // read them directly without a 2-hop buffer copy or duplicate VRAM.
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::Interface;
         let try_cast = d.flags & (TARGET | UNORDERED) != 0
             && d.flags & DENY_SHADER_RESOURCE == 0
             && d.format == 42
             && d.mip_levels == 1
-            && d.depth_or_array_size == 1
             && d.sample_count <= 1
             && alias_cast_on(&host.device);
         let mut made_cast = None;
@@ -5171,6 +5169,108 @@ float4 lit() : SV_Target { return 1.0; }
             };
             let at_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr + step };
             host.device.CreateShaderResourceView(&tex, Some(&srv), at_srv);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+
+        // Phase 10A: verify 2D array (6 layers -> Texture2DArray + TextureCube)
+        // and 3D volume (sky/cloud tables) also support RelaxedFormatCasting.
+        let desc_cube = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 32,
+            height: 32,
+            depth_or_array_size: 6,
+            mip_levels: 1,
+            format: 42,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 4,
+        };
+        let (tex_cube, cast_cube) = host_texture(&desc_cube, 0, std::ptr::null()).expect("2D array host_texture");
+        assert!(cast_cube, "expected 6-layer 2D array castable_r9g9b9e5=true");
+
+        let desc_3d = ResourceDesc {
+            dimension: 4, // TEXTURE3D
+            alignment: 0,
+            width: 32,
+            height: 32,
+            depth_or_array_size: 16,
+            mip_levels: 1,
+            format: 42,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 4,
+        };
+        let (tex_3d, cast_3d) = host_texture(&desc_3d, 0, std::ptr::null()).expect("3D host_texture");
+        assert!(cast_3d, "expected 3D volume castable_r9g9b9e5=true");
+
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 3,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .expect("CreateDescriptorHeap");
+            let step = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let base = heap.GetCPUDescriptorHandleForHeapStart();
+            let srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(67),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: 6,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(&tex_cube, Some(&srv_arr), base);
+            let srv_cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(67),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(
+                &tex_cube,
+                Some(&srv_cube),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr + step },
+            );
+            let srv_3d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(67),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(
+                &tex_3d,
+                Some(&srv_3d),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr + step * 2 },
+            );
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }

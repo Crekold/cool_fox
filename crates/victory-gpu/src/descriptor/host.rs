@@ -4465,6 +4465,22 @@ fn make_twinned(
                                     },
                                 },
                             },
+                            D3D12_RESOURCE_DIMENSION_TEXTURE1D if own.DepthOrArraySize > 1 => {
+                                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                    Format: DXGI_FORMAT(cast_format as i32),
+                                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                        Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                                            MostDetailedMip: 0,
+                                            MipLevels: u32::MAX,
+                                            FirstArraySlice: 0,
+                                            ArraySize: own.DepthOrArraySize as u32,
+                                            ResourceMinLODClamp: 0.0,
+                                        },
+                                    },
+                                }
+                            }
                             D3D12_RESOURCE_DIMENSION_TEXTURE1D => D3D12_SHADER_RESOURCE_VIEW_DESC {
                                 Format: DXGI_FORMAT(cast_format as i32),
                                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
@@ -4473,6 +4489,21 @@ fn make_twinned(
                                     Texture1D: D3D12_TEX1D_SRV {
                                         MostDetailedMip: 0,
                                         MipLevels: u32::MAX,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            },
+                            _ if own.DepthOrArraySize > 1 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT(cast_format as i32),
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        FirstArraySlice: 0,
+                                        ArraySize: own.DepthOrArraySize as u32,
+                                        PlaneSlice: 0,
                                         ResourceMinLODClamp: 0.0,
                                     },
                                 },
