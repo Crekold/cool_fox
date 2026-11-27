@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// or serves rays that do not run ([`idle_without_rays`]).
     #[cfg(windows)]
     hair: bool,
+    /// What this compute shader does exclusively for ray tracing ([`for_rays`]).
+    #[cfg(windows)]
+    rt_only: RayOnly,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -156,6 +159,88 @@ fn idle_without_rays(container: &[u8]) -> bool {
     !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
+/// What a compute program does exclusively for ray tracing (after edsuuu/VI-BR-PORT).
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RayOnly {
+    No,
+    Skin,
+    Resolve,
+    Activate,
+    Trace,
+    ShadowMask,
+}
+
+/// Classifies compute shaders that only serve ray tracing. `Fallback` and
+/// `Voxels` forms march the title's voxels without BVH structures and keep running.
+#[cfg(windows)]
+fn for_rays(bytes: &[u8]) -> RayOnly {
+    let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
+    if has(b"CSComputeSkinning") || has(b"CSGenerateHairVB") {
+        RayOnly::Skin
+    } else if has(b"CS_RaytracingResolve") {
+        RayOnly::Resolve
+    } else if has(b"CS_ScreenProbes_ActivateRays") {
+        RayOnly::Activate
+    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH"))
+        || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels"))
+    {
+        RayOnly::Trace
+    } else if has(b"CS_GenerateShadowMasks_Raytraced")
+        || has(b"CS_RTShadowTrace")
+        || has(b"CS_RaytraceShadows")
+    {
+        RayOnly::ShadowMask
+    } else {
+        RayOnly::No
+    }
+}
+
+/// Whether a dispatch of `this` is skipped because it only serves rays and the
+/// BVH structure builder is off (every ray is a guaranteed miss). Each class
+/// can be re-enabled independently with `VICTORY_RT_SKIN=1`,
+/// `VICTORY_RT_RESOLVE=1`, `VICTORY_RT_TRACE=1`, `VICTORY_ACTIVATE_RAYS=1`,
+/// or `VICTORY_RT_SHADOW=1`; `ShadowMask` is opt-in via `VICTORY_SKIP_RT_SHADOW=1`.
+#[cfg(windows)]
+pub(crate) fn skips_ray_only(this: This) -> bool {
+    fn off(switch: &str) -> bool {
+        !builder_runs() && std::env::var_os(switch).is_none_or(|v| v != "1")
+    }
+    static SKIN: OnceLock<bool> = OnceLock::new();
+    static RESOLVE: OnceLock<bool> = OnceLock::new();
+    static ACTIVATE: OnceLock<bool> = OnceLock::new();
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    static SHADOW: OnceLock<bool> = OnceLock::new();
+    if this.is_null() {
+        return false;
+    }
+    pipeline(this).shaders.iter().any(|s| match s.rt_only {
+        RayOnly::No => false,
+        RayOnly::Skin => *SKIN.get_or_init(|| off("VICTORY_RT_SKIN")),
+        RayOnly::Resolve => *RESOLVE.get_or_init(|| off("VICTORY_RT_RESOLVE")),
+        RayOnly::Activate => *ACTIVATE.get_or_init(|| off("VICTORY_ACTIVATE_RAYS")),
+        RayOnly::Trace => *TRACE.get_or_init(|| off("VICTORY_RT_TRACE")),
+        RayOnly::ShadowMask => *SHADOW.get_or_init(|| {
+            std::env::var_os("VICTORY_SKIP_RT_SHADOW").is_some_and(|v| v == "1") && off("VICTORY_RT_SHADOW")
+        }),
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn ray_programs_are_known_by_name() {
+    assert_eq!(for_rays(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."), RayOnly::Skin);
+    assert_eq!(for_rays(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."), RayOnly::No);
+    assert_eq!(for_rays(b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."), RayOnly::Resolve);
+    assert_eq!(for_rays(b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."), RayOnly::Activate);
+    assert_eq!(for_rays(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."), RayOnly::Skin);
+    assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."), RayOnly::Trace);
+    assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."), RayOnly::No);
+    assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."), RayOnly::Trace);
+    assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."), RayOnly::No);
+    assert_eq!(for_rays(b"..\0CS_RaytraceShadows_Mixed_22f3acbc_Wrapped\0.."), RayOnly::ShadowMask);
+}
+
 /// Whether a container's program is one of those that animate and draw hair
 /// strands, by its name. `VICTORY_HAIR` has them run.
 /// shortcut: left out, as some of them do not translate (an address from a
@@ -218,6 +303,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 hair: hair_strands(bytes) || idle_without_rays(bytes),
+                #[cfg(windows)]
+                rt_only: if stage == "compute" { for_rays(bytes) } else { RayOnly::No },
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
