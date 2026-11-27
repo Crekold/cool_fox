@@ -2089,13 +2089,18 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 32u; stride >= 1u; stride >>= 1u) {
+        if (thread < stride) {
+            uint4 a = parts[thread];
+            uint4 b = parts[thread + stride];
+            a = (a ^ b) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = a.yzwx ^ (a >> 15);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0u) return;
     h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -4473,6 +4478,8 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::CardCompareBefore, 1);
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -5681,7 +5688,13 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        #[cfg(feature = "diagnostics")]
+        let mut check_idx = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            #[cfg(feature = "diagnostics")]
+            {
+                check_idx = Some(lists.len());
+            }
             lists.push(Some(check));
         }
         #[cfg(feature = "diagnostics")]
@@ -5703,13 +5716,16 @@ impl Host {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(idx) = &mut check_idx {
+                *idx += 1;
+            }
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists(|| {
+            if let Some([front, pre_check, behind]) = self.span_lists(|| {
                 let mut names = std::collections::BTreeSet::new();
                 for run in runs {
                     if let Ok(p) = run.pipelines.lock() {
@@ -5730,8 +5746,11 @@ impl Host {
                 )
             }) {
                 lists.insert(0, Some(front));
-                lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
+                if let Some(idx) = check_idx {
+                    lists.insert(idx + 1, Some(pre_check));
+                }
+                lists.push(Some(behind));
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.

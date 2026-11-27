@@ -38,6 +38,7 @@ set "VICTORY_THIN=0"
 set "VICTORY_JOIN_PARTS=0"
 set "VICTORY_UPLOAD_AHEAD=1"
 set "VICTORY_GPU_TIMING=1"
+set "VICTORY_D3D12_DRED=1"
 set "VICTORY_LOG=info"
 
 echo Running RTX 2080 Phase 4 per-shader hardware GPU profiler -> rtx2080-shaderrank.log

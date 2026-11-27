@@ -123,14 +123,18 @@ pub(crate) enum C {
     NothingBack,
     NothingBackUs,
     /// Waits for every earlier shader write recorded into host lists: for
-    /// the title's barrier groups, for its barriers on buffers, and the
-    /// indirect commands bounded (each a dispatch of ours between two such
-    /// waits).
+    /// the title's barrier groups, pipeline syncs, barriers on buffers,
+    /// single indirect clamps (2 UAV barriers each), batched indirect clamps
+    /// (1 UAV barrier each), and the UAV barrier before `CARD_COMPARE`.
     WaitsForGroups,
+    WaitsForSync,
     WaitsForBuffers,
     IndirectBounded,
+    IndirectBatched,
+    CardCompareBefore,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 84;
+const _: () = assert!((C::CardCompareBefore as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1344,12 +1348,15 @@ pub(crate) fn log(frames: f64) {
         );
     }
     tracing::info!(
-        "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
-         for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+        "  waits for every earlier shader write, per frame: {:.0} barrier_groups, {:.0} pipeline_sync, \
+         {:.0} buffer_barriers, {:.0} indirect_single (2 UAVs), {:.0} indirect_batch (1 UAV), \
+         {:.0} card_compare_uav; barrier experiment {}",
         c[C::WaitsForGroups as usize],
+        c[C::WaitsForSync as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::IndirectBatched as usize],
+        c[C::CardCompareBefore as usize],
         barrier_test()
     );
     // What is compared after submissions, largest first, and how much of

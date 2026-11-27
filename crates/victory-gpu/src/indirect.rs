@@ -669,7 +669,7 @@ pub(crate) fn open_batch(
         }
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    crate::copystat::add(crate::copystat::C::IndirectBatched, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.

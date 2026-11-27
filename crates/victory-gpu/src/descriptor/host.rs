@@ -4183,6 +4183,68 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Zero-copy relaxed format cast: placed R9G9B9E5_SHAREDEXP SRV
+            // alias directly views the underlying R32_UINT UAV texture without
+            // allocating a duplicate host texture or running `texture::alias`.
+            if let Some((source, cast_format)) = crate::resource::castable_alias_of(resource)
+                && let Some(copy) = crate::resource::host_copy(source)
+            {
+                let texture = &copy.texture;
+                let srv = match desc.as_ref().map(srv_desc) {
+                    Some(mut d) => {
+                        if d.Format.0 == 0 {
+                            d.Format = DXGI_FORMAT(cast_format as i32);
+                        }
+                        d
+                    }
+                    None => {
+                        // SAFETY: a live texture.
+                        let own = unsafe { texture.GetDesc() };
+                        match own.Dimension {
+                            D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT(cast_format as i32),
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture3D: D3D12_TEX3D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            },
+                            D3D12_RESOURCE_DIMENSION_TEXTURE1D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT(cast_format as i32),
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture1D: D3D12_TEX1D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            },
+                            _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT(cast_format as i32),
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2D: D3D12_TEX2D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            },
+                        }
+                    }
+                };
+                // SAFETY: `source` was created with `CreateCommittedResource3` casting to `cast_format`.
+                unsafe { device.CreateShaderResourceView(texture, Some(&srv), at) };
+                return Some(Some(texture.clone()));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it

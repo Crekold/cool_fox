@@ -1578,7 +1578,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                         "a pipeline sync"
                     );
                 }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                crate::copystat::add(crate::copystat::C::WaitsForSync, 1);
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -2133,33 +2133,108 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Diagnostics: safely dump the first unique raw `barrier_groups` headers
+/// (`VICTORY_DUMP_BARRIER_GROUPS=1`) so D3D12.X's exact binary struct layout
+/// can be verified before decoding resource-specific barriers.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn dump_barrier_groups(count: u32, groups: *const u8) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DUMP_BARRIER_GROUPS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    if count == 0 || groups.is_null() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let idx = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if idx >= 24 {
+        return;
+    }
+    let readable = |ptr: usize, bytes: usize| -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        };
+        if ptr < 0x1_0000 || ptr >= 0x0000_8000_0000_0000 {
+            return false;
+        }
+        // SAFETY: `VirtualQuery` checks address validity without faulting.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(ptr as *const _, &mut mbi, size_of_val(&mbi)) };
+        if got == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        if mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            return false;
+        }
+        let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        ptr.saturating_add(bytes) <= end
+    };
+    let base = groups as usize;
+    let take_groups = (count as usize).min(4);
+    let bytes = take_groups * 16;
+    if !readable(base, bytes) {
+        tracing::info!(idx, count, ptr = format_args!("{base:#x}"), "barrier_groups dump: unreadable");
+        return;
+    }
+    // SAFETY: verified committed and readable above.
+    let words: Vec<u32> = (0..bytes / 4)
+        .map(|i| unsafe { groups.cast::<u32>().add(i).read_unaligned() })
+        .collect();
+    let mut sub_dump = String::new();
+    if words.len() >= 4 {
+        let p = u64::from(words[2]) | (u64::from(words[3]) << 32);
+        if readable(p as usize, 64) {
+            let sub: Vec<String> = (0..16)
+                .map(|i| {
+                    // SAFETY: verified committed and readable above.
+                    let w = unsafe { (p as *const u32).add(i).read_unaligned() };
+                    format!("{w:#x}")
+                })
+                .collect();
+            sub_dump = format!(" first_ptr={p:#x} first64=[{}]", sub.join(", "));
+        }
+    }
+    tracing::info!(
+        idx,
+        count,
+        words = ?words.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>(),
+        sub_dump,
+        "barrier_groups raw dump"
+    );
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = groups;
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
+        dump_barrier_groups(count, groups);
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+    }
+    #[cfg(windows)]
+    if count > 0 {
+        // Always mark state synced even when `VICTORY_BARRIER_TEST=groups`
+        // skips the GPU barrier so indirect batch invalidation stays intact.
+        with_state(this, |_, state| state.synced());
+        #[cfg(feature = "diagnostics")]
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
-    }
-    #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if let Some(list) = host_list(this) {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
